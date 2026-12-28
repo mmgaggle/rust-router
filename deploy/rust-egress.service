@@ -1,0 +1,30 @@
+[Unit]
+Description=rust-egress Vault-Backed HTTPS Intercepting/Splicing Proxy
+After=network-online.target vault.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rust-egress
+Group=rust-egress
+ExecStart=/usr/local/bin/rust-egress serve --config /etc/rust-egress/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/rust-egress
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

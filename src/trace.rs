@@ -26,7 +26,6 @@ pub struct KvTraceRecord {
     pub trace_complete: bool,
     pub timings: TraceTimings,
     pub tokens: TraceTokens,
-    pub cost_usd: f64,
     pub cache_meta: TraceCacheMeta,
 }
 

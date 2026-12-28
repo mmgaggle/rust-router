@@ -9,11 +9,11 @@ use base64::Engine;
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, IsCa, KeyPair};
 use rust_router::config::{
     EgressConfig, EgressHostConfig, EgressInjectLocation, EgressInjectRule, EgressMode,
-    EgressPathRule, Protocol, UpstreamConfig, VaultAuthConfig, VaultConfig,
+    EgressPathRule, VaultAuthConfig, VaultBaseConfig,
 };
 use rust_router::egress::audit::EgressAuditRecord;
 use rust_router::egress::{serve_egress, EgressRuntime};
-use rust_router::metrics::RouterMetrics;
+use rust_router::metrics::{EgressMetrics, MetricsRenderer};
 use rust_router::store::{CreateTokenParams, Store};
 use rust_router::tls::build_tls_config;
 use rust_router::vault::VaultClient;
@@ -250,19 +250,9 @@ async fn end_to_end_egress_gh_git_redmine_splice_scrub_and_policy() {
     )
     .await;
 
-    // 2. Spawn mock HashiCorp Vault holding LLM key, salt, egress CA, GitHub PAT, and Redmine key
+    // 2. Spawn mock HashiCorp Vault holding ONLY egress CA, GitHub PAT, and Redmine key
+    //    (proving rust-egress needs zero access to LLM provider secrets!)
     let mut vault_secrets: HashMap<String, HashMap<String, String>> = HashMap::new();
-    vault_secrets.insert(
-        "rust-router/providers/anthropic".into(),
-        HashMap::from([("api_key".into(), "sk-ant-unused".into())]),
-    );
-    vault_secrets.insert(
-        "rust-router/trace-salt".into(),
-        HashMap::from([(
-            "salt_hex".into(),
-            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
-        )]),
-    );
     vault_secrets.insert(
         "rust-router/egress-ca".into(),
         HashMap::from([
@@ -443,13 +433,11 @@ async fn end_to_end_egress_gh_git_redmine_splice_scrub_and_policy() {
 
     let audit_dir = tmp.path().join("egress-audit");
     let egress_cfg = EgressConfig {
-        enabled: true,
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         require_proxy_auth: true,
         vault_ca_path: Some("rust-router/egress-ca".into()),
         vault_ca_cert_field: "cert_pem".into(),
         vault_ca_key_field: "key_pem".into(),
-        audit_dir: Some(audit_dir.clone()),
         leaf_cert_ttl_secs: 86_400,
         upstream_connect_timeout_secs: 5,
         upstream_idle_timeout_secs: 30,
@@ -463,7 +451,7 @@ async fn end_to_end_egress_gh_git_redmine_splice_scrub_and_policy() {
         hosts,
     };
 
-    let vault_cfg = VaultConfig {
+    let vault_cfg = VaultBaseConfig {
         addr: format!("http://{}", vault_addr),
         ca_cert_pem_path: None,
         kv_mount: "secret".into(),
@@ -472,34 +460,17 @@ async fn end_to_end_egress_gh_git_redmine_splice_scrub_and_policy() {
         },
         cache_ttl_secs: 300,
         hard_expiry_secs: 900,
-        trace_salt_path: "rust-router/trace-salt".into(),
-        trace_salt_field: "salt_hex".into(),
     };
-    let llm_upstreams = HashMap::from([(
-        "anthropic".into(),
-        UpstreamConfig {
-            protocol: Protocol::Anthropic,
-            base_url: "https://api.anthropic.com".into(),
-            vault_secret_path: "rust-router/providers/anthropic".into(),
-            vault_secret_field: "api_key".into(),
-            ca_cert_pem_path: None,
-        },
-    )]);
 
-    let metrics = RouterMetrics::new();
-    let vault = VaultClient::new(
-        vault_cfg,
-        &llm_upstreams,
-        Some(&egress_cfg),
-        Some(metrics.clone()),
-    )
-    .unwrap();
-    vault.startup_verify().await.unwrap();
+    let metrics = EgressMetrics::new();
+    let vault = VaultClient::for_egress(&vault_cfg, &egress_cfg, Some(metrics.clone())).unwrap();
+    let ca_bundle = vault.startup_verify_egress().await.unwrap();
 
-    let store = Store::open(&tmp.path().join("router.db")).await.unwrap();
+    let store = Store::open(&tmp.path().join("egress.db")).await.unwrap();
     let egress_rt = EgressRuntime::new(
         egress_cfg,
         audit_dir.clone(),
+        ca_bundle,
         vault,
         store.clone(),
         metrics.clone(),
@@ -522,9 +493,6 @@ async fn end_to_end_egress_gh_git_redmine_splice_scrub_and_policy() {
         .create_token(CreateTokenParams {
             agent_id: "dev-agent-01".into(),
             allowed_upstreams: vec!["egress".into()],
-            daily_budget_usd: None,
-            total_budget_usd: None,
-            max_in_flight: None,
             ttl_secs: Some(3600),
         })
         .await
@@ -535,9 +503,6 @@ async fn end_to_end_egress_gh_git_redmine_splice_scrub_and_policy() {
         .create_token(CreateTokenParams {
             agent_id: "triage-bot".into(),
             allowed_upstreams: vec!["egress:ceph_tracker".into()],
-            daily_budget_usd: None,
-            total_budget_usd: None,
-            max_in_flight: None,
             ttl_secs: Some(3600),
         })
         .await
@@ -772,16 +737,17 @@ async fn end_to_end_egress_gh_git_redmine_splice_scrub_and_policy() {
     assert!(!raw_audit_text.contains(REAL_REDMINE_KEY));
     assert!(raw_audit_text.contains("key=[VAULT:vh_redmine]&include=journals"));
 
-    // Verify Prometheus egress metrics recorded injections, redactions, and denials!
+    // Verify Prometheus rust_egress_* metrics recorded injections, redactions, and denials!
     let prom = metrics.render_openmetrics();
-    assert!(prom.contains("rust_router_egress_requests_total"));
-    assert!(prom.contains("rust_router_egress_denied_total"));
+    assert!(prom.contains("rust_egress_requests_total"));
+    assert!(prom.contains("rust_egress_denied_total"));
     assert!(prom.contains("reason=\"host_not_allowlisted\""));
     assert!(prom.contains("reason=\"policy_denied\""));
-    assert!(prom.contains("rust_router_egress_secret_injections_total"));
+    assert!(prom.contains("rust_egress_secret_injections_total"));
     assert!(prom.contains("handle=\"vh_github\""));
     assert!(prom.contains("handle=\"vh_redmine\""));
-    assert!(prom.contains("rust_router_egress_secrets_scrubbed_total"));
+    assert!(prom.contains("rust_egress_secrets_scrubbed_total"));
+    assert!(prom.contains("rust_egress_vault_refresh_total"));
 
     let _ = shutdown_tx.send(());
     let _ = egress_task.await;

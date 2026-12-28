@@ -1,3 +1,4 @@
+use crate::vault::VaultMetricsSink;
 use anyhow::Result;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -12,12 +13,15 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 use std::future::Future;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 const OPENMETRICS_CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
+pub trait MetricsRenderer: Send + Sync {
+    fn render_openmetrics(&self) -> String;
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct RequestLabels {
@@ -57,14 +61,6 @@ pub struct TokenLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct CostLabels {
-    pub agent_id: String,
-    pub upstream: String,
-    pub protocol: String,
-    pub model: String,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct CacheHitLabels {
     pub agent_id: String,
     pub upstream: String,
@@ -80,7 +76,7 @@ pub struct LatencyLabels {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct VaultRefreshLabels {
-    pub upstream: String,
+    pub target: String,
     pub outcome: String,
 }
 
@@ -89,40 +85,7 @@ pub struct UpstreamOnlyLabels {
     pub upstream: String,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct EgressRequestLabels {
-    pub agent_id: String,
-    pub host: String,
-    pub mode: String,
-    pub method: String,
-    pub status: String,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct EgressDeniedLabels {
-    pub host: String,
-    pub reason: String,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct EgressInjectLabels {
-    pub agent_id: String,
-    pub host: String,
-    pub handle: String,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct EgressBytesLabels {
-    pub agent_id: String,
-    pub host: String,
-    pub direction: String,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct HostOnlyLabels {
-    pub host: String,
-}
-
+/// Prometheus metrics for `rust-router` (LLM pass-through & KV-cache observability).
 pub struct RouterMetrics {
     registry: Registry,
     pub requests_total: Family<RequestLabels, Counter>,
@@ -130,7 +93,6 @@ pub struct RouterMetrics {
     pub upstream_errors_total: Family<UpstreamErrorLabels, Counter>,
     pub in_flight_requests: Family<InFlightLabels, Gauge>,
     pub tokens_total: Family<TokenLabels, Counter>,
-    pub cost_usd_total: Family<CostLabels, Counter<f64, AtomicU64>>,
     pub cache_hit_ratio: Family<CacheHitLabels, Histogram>,
     pub ttft_seconds: Family<LatencyLabels, Histogram>,
     pub first_visible_seconds: Family<LatencyLabels, Histogram>,
@@ -138,11 +100,6 @@ pub struct RouterMetrics {
     pub tpot_seconds: Family<LatencyLabels, Histogram>,
     pub vault_refresh_total: Family<VaultRefreshLabels, Counter>,
     pub trace_incomplete_total: Family<UpstreamOnlyLabels, Counter>,
-    pub egress_requests_total: Family<EgressRequestLabels, Counter>,
-    pub egress_denied_total: Family<EgressDeniedLabels, Counter>,
-    pub egress_secret_injections_total: Family<EgressInjectLabels, Counter>,
-    pub egress_secrets_scrubbed_total: Family<HostOnlyLabels, Counter>,
-    pub egress_bytes_total: Family<EgressBytesLabels, Counter>,
 }
 
 /// RAII guard that increments `in_flight_requests` on creation and decrements it on drop
@@ -154,7 +111,10 @@ pub struct MetricsInFlightGuard {
 
 impl Drop for MetricsInFlightGuard {
     fn drop(&mut self) {
-        self.metrics.in_flight_requests.get_or_create(&self.labels).dec();
+        self.metrics
+            .in_flight_requests
+            .get_or_create(&self.labels)
+            .dec();
     }
 }
 
@@ -172,7 +132,7 @@ impl RouterMetrics {
         let auth_rejections_total = Family::<AuthRejectionLabels, Counter>::default();
         registry.register(
             "auth_rejections",
-            "Requests rejected before forwarding due to auth, scope, budget, or concurrency limits",
+            "Requests rejected before forwarding due to invalid, expired, revoked, or out-of-scope token",
             auth_rejections_total.clone(),
         );
 
@@ -195,13 +155,6 @@ impl RouterMetrics {
             "tokens",
             "Normalized token counts (input_uncached, cache_read, cache_write, output_total, output_thinking)",
             tokens_total.clone(),
-        );
-
-        let cost_usd_total = Family::<CostLabels, Counter<f64, AtomicU64>>::default();
-        registry.register(
-            "cost_usd",
-            "Estimated inference spend in USD based on configured pricing",
-            cost_usd_total.clone(),
         );
 
         let cache_hit_ratio = Family::<CacheHitLabels, Histogram>::new_with_constructor(|| {
@@ -253,7 +206,7 @@ impl RouterMetrics {
         let vault_refresh_total = Family::<VaultRefreshLabels, Counter>::default();
         registry.register(
             "vault_refresh",
-            "HashiCorp Vault upstream key fetch outcomes (ok, cached_fallback, failed)",
+            "HashiCorp Vault secret fetch outcomes (ok, cached_fallback, failed)",
             vault_refresh_total.clone(),
         );
 
@@ -264,41 +217,6 @@ impl RouterMetrics {
             trace_incomplete_total.clone(),
         );
 
-        let egress_requests_total = Family::<EgressRequestLabels, Counter>::default();
-        registry.register(
-            "egress_requests",
-            "Completed egress proxy requests/tunnels by agent, host, mode, method, and status",
-            egress_requests_total.clone(),
-        );
-
-        let egress_denied_total = Family::<EgressDeniedLabels, Counter>::default();
-        registry.register(
-            "egress_denied",
-            "Egress requests denied by host allowlist, port, auth, or path/method policy",
-            egress_denied_total.clone(),
-        );
-
-        let egress_secret_injections_total = Family::<EgressInjectLabels, Counter>::default();
-        registry.register(
-            "egress_secret_injections",
-            "Host-bound Vault secret handle substitutions performed on egress requests",
-            egress_secret_injections_total.clone(),
-        );
-
-        let egress_secrets_scrubbed_total = Family::<HostOnlyLabels, Counter>::default();
-        registry.register(
-            "egress_secrets_scrubbed",
-            "Occurrences of real Vault secrets redacted from upstream egress responses",
-            egress_secrets_scrubbed_total.clone(),
-        );
-
-        let egress_bytes_total = Family::<EgressBytesLabels, Counter>::default();
-        registry.register(
-            "egress_bytes",
-            "Total egress proxy payload bytes transferred (tx/rx)",
-            egress_bytes_total.clone(),
-        );
-
         Arc::new(Self {
             registry,
             requests_total,
@@ -306,7 +224,6 @@ impl RouterMetrics {
             upstream_errors_total,
             in_flight_requests,
             tokens_total,
-            cost_usd_total,
             cache_hit_ratio,
             ttft_seconds,
             first_visible_seconds,
@@ -314,11 +231,6 @@ impl RouterMetrics {
             tpot_seconds,
             vault_refresh_total,
             trace_incomplete_total,
-            egress_requests_total,
-            egress_denied_total,
-            egress_secret_injections_total,
-            egress_secrets_scrubbed_total,
-            egress_bytes_total,
         })
     }
 
@@ -337,31 +249,157 @@ impl RouterMetrics {
             labels,
         }
     }
+}
 
-    pub fn record_vault_refresh(&self, upstream: &str, outcome: &str) {
+impl VaultMetricsSink for RouterMetrics {
+    fn record_vault_refresh(&self, target: &str, outcome: &str) {
         self.vault_refresh_total
             .get_or_create(&VaultRefreshLabels {
-                upstream: upstream.to_string(),
+                target: target.to_string(),
                 outcome: outcome.to_string(),
             })
             .inc();
     }
+}
 
-    pub fn render_openmetrics(&self) -> String {
+impl MetricsRenderer for RouterMetrics {
+    fn render_openmetrics(&self) -> String {
         let mut buf = String::new();
         let _ = encode(&mut buf, &self.registry);
         buf
     }
 }
 
-pub fn build_metrics_router(metrics: Arc<RouterMetrics>) -> Router {
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressRequestLabels {
+    pub agent_id: String,
+    pub host: String,
+    pub mode: String,
+    pub method: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressDeniedLabels {
+    pub host: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressInjectLabels {
+    pub agent_id: String,
+    pub host: String,
+    pub handle: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressBytesLabels {
+    pub agent_id: String,
+    pub host: String,
+    pub direction: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct HostOnlyLabels {
+    pub host: String,
+}
+
+/// Prometheus metrics for `rust-egress` (dedicated HTTPS CONNECT splice/bump proxy).
+pub struct EgressMetrics {
+    registry: Registry,
+    pub requests_total: Family<EgressRequestLabels, Counter>,
+    pub denied_total: Family<EgressDeniedLabels, Counter>,
+    pub secret_injections_total: Family<EgressInjectLabels, Counter>,
+    pub secrets_scrubbed_total: Family<HostOnlyLabels, Counter>,
+    pub bytes_total: Family<EgressBytesLabels, Counter>,
+    pub vault_refresh_total: Family<VaultRefreshLabels, Counter>,
+}
+
+impl EgressMetrics {
+    pub fn new() -> Arc<Self> {
+        let mut registry = Registry::with_prefix("rust_egress");
+
+        let requests_total = Family::<EgressRequestLabels, Counter>::default();
+        registry.register(
+            "requests",
+            "Completed egress proxy requests/tunnels by agent, host, mode, method, and status",
+            requests_total.clone(),
+        );
+
+        let denied_total = Family::<EgressDeniedLabels, Counter>::default();
+        registry.register(
+            "denied",
+            "Egress requests denied by host allowlist, port, auth, or path/method policy",
+            denied_total.clone(),
+        );
+
+        let secret_injections_total = Family::<EgressInjectLabels, Counter>::default();
+        registry.register(
+            "secret_injections",
+            "Host-bound Vault secret handle substitutions performed on egress requests",
+            secret_injections_total.clone(),
+        );
+
+        let secrets_scrubbed_total = Family::<HostOnlyLabels, Counter>::default();
+        registry.register(
+            "secrets_scrubbed",
+            "Occurrences of real Vault secrets redacted from upstream egress responses",
+            secrets_scrubbed_total.clone(),
+        );
+
+        let bytes_total = Family::<EgressBytesLabels, Counter>::default();
+        registry.register(
+            "bytes",
+            "Total egress proxy payload bytes transferred (tx/rx)",
+            bytes_total.clone(),
+        );
+
+        let vault_refresh_total = Family::<VaultRefreshLabels, Counter>::default();
+        registry.register(
+            "vault_refresh",
+            "HashiCorp Vault egress secret fetch outcomes (ok, cached_fallback, failed)",
+            vault_refresh_total.clone(),
+        );
+
+        Arc::new(Self {
+            registry,
+            requests_total,
+            denied_total,
+            secret_injections_total,
+            secrets_scrubbed_total,
+            bytes_total,
+            vault_refresh_total,
+        })
+    }
+}
+
+impl VaultMetricsSink for EgressMetrics {
+    fn record_vault_refresh(&self, target: &str, outcome: &str) {
+        self.vault_refresh_total
+            .get_or_create(&VaultRefreshLabels {
+                target: target.to_string(),
+                outcome: outcome.to_string(),
+            })
+            .inc();
+    }
+}
+
+impl MetricsRenderer for EgressMetrics {
+    fn render_openmetrics(&self) -> String {
+        let mut buf = String::new();
+        let _ = encode(&mut buf, &self.registry);
+        buf
+    }
+}
+
+pub fn build_metrics_router(metrics: Arc<dyn MetricsRenderer>) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(metrics)
 }
 
-async fn metrics_handler(State(metrics): State<Arc<RouterMetrics>>) -> impl IntoResponse {
+async fn metrics_handler(State(metrics): State<Arc<dyn MetricsRenderer>>) -> impl IntoResponse {
     (
         StatusCode::OK,
         [(http::header::CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)],
@@ -377,11 +415,11 @@ async fn healthz_handler() -> impl IntoResponse {
     )
 }
 
-/// Serves Prometheus `/metrics` on a dedicated listener (typically `127.0.0.1:9090`),
-/// completely isolated from the Agent VLAN TLS proxy port.
+/// Serves Prometheus `/metrics` on a dedicated listener (typically `127.0.0.1:9090` / `9091`),
+/// completely isolated from the Agent VLAN proxy ports.
 pub async fn serve_metrics<F>(
     listener: TcpListener,
-    metrics: Arc<RouterMetrics>,
+    metrics: Arc<dyn MetricsRenderer>,
     shutdown: F,
 ) -> Result<()>
 where

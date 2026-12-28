@@ -9,10 +9,11 @@ use crate::egress::certs::LeafCertCache;
 use crate::egress::policy::{CompiledHostRule, PolicyDecision};
 use crate::egress::scrub::{build_scrub_needles, scrub_headers, ScrubStream};
 use crate::metrics::{
-    EgressBytesLabels, EgressDeniedLabels, EgressInjectLabels, EgressRequestLabels, RouterMetrics,
+    EgressBytesLabels, EgressDeniedLabels, EgressInjectLabels, EgressMetrics, EgressRequestLabels,
+    HostOnlyLabels,
 };
 use crate::store::{AuthError, Store};
-use crate::vault::{VaultClient, VaultError};
+use crate::vault::{EgressCaBundle, VaultClient, VaultError};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use base64::engine::general_purpose::STANDARD;
@@ -41,7 +42,7 @@ pub struct EgressRuntime {
     pub cfg: EgressConfig,
     pub vault: Arc<VaultClient>,
     pub store: Arc<Store>,
-    pub metrics: Arc<RouterMetrics>,
+    pub metrics: Arc<EgressMetrics>,
     pub audit: Arc<EgressAuditWriter>,
     pub cert_cache: Option<Arc<LeafCertCache>>,
     pub rules_by_host: HashMap<String, Arc<CompiledHostRule>>,
@@ -53,10 +54,11 @@ pub struct EgressRuntime {
 impl EgressRuntime {
     pub async fn new(
         cfg: EgressConfig,
-        default_audit_dir: std::path::PathBuf,
+        audit_dir: std::path::PathBuf,
+        ca_bundle: Option<EgressCaBundle>,
         vault: Arc<VaultClient>,
         store: Arc<Store>,
-        metrics: Arc<RouterMetrics>,
+        metrics: Arc<EgressMetrics>,
     ) -> Result<Arc<Self>> {
         let mut rules_by_host = HashMap::with_capacity(cfg.hosts.len());
         let mut has_bump = false;
@@ -69,9 +71,7 @@ impl EgressRuntime {
         }
 
         let cert_cache = if has_bump {
-            let bundle = vault
-                .fetch_egress_ca()
-                .await?
+            let bundle = ca_bundle
                 .context("egress bump hosts configured, but Vault egress CA bundle is missing")?;
             Some(LeafCertCache::from_vault_bundle(
                 &bundle,
@@ -109,7 +109,6 @@ impl EgressRuntime {
             .build()
             .context("failed to build upstream reqwest client for egress proxy")?;
 
-        let audit_dir = cfg.audit_dir.clone().unwrap_or(default_audit_dir);
         let audit = EgressAuditWriter::open(audit_dir)?;
 
         Ok(Arc::new(Self {
@@ -213,7 +212,7 @@ async fn handle_proxy_request(
 ) -> Response<Body> {
     if req.method() != Method::CONNECT {
         rt.metrics
-            .egress_denied_total
+            .denied_total
             .get_or_create(&EgressDeniedLabels {
                 host: req
                     .uri()
@@ -235,7 +234,7 @@ async fn handle_proxy_request(
 
     let Some(rule) = rt.rules_by_host.get(&host).cloned() else {
         rt.metrics
-            .egress_denied_total
+            .denied_total
             .get_or_create(&EgressDeniedLabels {
                 host: host.clone(),
                 reason: "host_not_allowlisted".to_string(),
@@ -250,7 +249,7 @@ async fn handle_proxy_request(
 
     if !rule.allows_port(port) {
         rt.metrics
-            .egress_denied_total
+            .denied_total
             .get_or_create(&EgressDeniedLabels {
                 host: host.clone(),
                 reason: "port_not_allowed".to_string(),
@@ -267,9 +266,9 @@ async fn handle_proxy_request(
     let agent_id = match extract_proxy_auth_token(req.headers()) {
         Some(raw_token) => match rt.store.authenticate_egress(&raw_token, &rule.rule_name).await {
             Ok(agent) => agent,
-            Err(AuthError::UpstreamNotAllowed(_)) => {
+            Err(AuthError::ScopeDenied(_)) => {
                 rt.metrics
-                    .egress_denied_total
+                    .denied_total
                     .get_or_create(&EgressDeniedLabels {
                         host: host.clone(),
                         reason: "token_scope_denied".to_string(),
@@ -283,7 +282,7 @@ async fn handle_proxy_request(
             }
             Err(_) => {
                 rt.metrics
-                    .egress_denied_total
+                    .denied_total
                     .get_or_create(&EgressDeniedLabels {
                         host: host.clone(),
                         reason: "proxy_auth_failed".to_string(),
@@ -295,7 +294,7 @@ async fn handle_proxy_request(
         None => {
             if rt.cfg.require_proxy_auth {
                 rt.metrics
-                    .egress_denied_total
+                    .denied_total
                     .get_or_create(&EgressDeniedLabels {
                         host: host.clone(),
                         reason: "proxy_auth_missing".to_string(),
@@ -357,7 +356,7 @@ async fn handle_proxy_request(
                 let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 rt_bg
                     .metrics
-                    .egress_requests_total
+                    .requests_total
                     .get_or_create(&EgressRequestLabels {
                         agent_id: agent_bg.clone(),
                         host: host_bg.clone(),
@@ -369,7 +368,7 @@ async fn handle_proxy_request(
                 if bytes_tx > 0 {
                     rt_bg
                         .metrics
-                        .egress_bytes_total
+                        .bytes_total
                         .get_or_create(&EgressBytesLabels {
                             agent_id: agent_bg.clone(),
                             host: host_bg.clone(),
@@ -380,7 +379,7 @@ async fn handle_proxy_request(
                 if bytes_rx > 0 {
                     rt_bg
                         .metrics
-                        .egress_bytes_total
+                        .bytes_total
                         .get_or_create(&EgressBytesLabels {
                             agent_id: agent_bg.clone(),
                             host: host_bg.clone(),
@@ -509,7 +508,7 @@ async fn handle_bumped_request(
         PolicyDecision::Allow => {}
         PolicyDecision::DeniedByRule | PolicyDecision::DefaultDeny => {
             rt.metrics
-                .egress_denied_total
+                .denied_total
                 .get_or_create(&EgressDeniedLabels {
                     host: host.clone(),
                     reason: "policy_denied".to_string(),
@@ -552,7 +551,7 @@ async fn handle_bumped_request(
                 "upstream secret provider unavailable",
             );
         }
-        Err(VaultError::UnknownUpstream(u)) => {
+        Err(VaultError::UnknownSecret(u)) => {
             error!(request_id = %request_id, host = %host, key = %u, "missing egress Vault secret mapping");
             return text_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -570,7 +569,7 @@ async fn handle_bumped_request(
         );
         for handle in &injection.injected_handles {
             rt.metrics
-                .egress_secret_injections_total
+                .secret_injections_total
                 .get_or_create(&EgressInjectLabels {
                     agent_id: agent_id.clone(),
                     host: host.clone(),
@@ -721,7 +720,7 @@ impl BumpedAuditCtx {
         let duration_ms = self.t0.elapsed().as_secs_f64() * 1000.0;
 
         rt.metrics
-            .egress_requests_total
+            .requests_total
             .get_or_create(&EgressRequestLabels {
                 agent_id: self.agent_id.clone(),
                 host: self.host.clone(),
@@ -732,15 +731,15 @@ impl BumpedAuditCtx {
             .inc();
         if scrubbed > 0 {
             rt.metrics
-                .egress_secrets_scrubbed_total
-                .get_or_create(&crate::metrics::HostOnlyLabels {
+                .secrets_scrubbed_total
+                .get_or_create(&HostOnlyLabels {
                     host: self.host.clone(),
                 })
                 .inc_by(scrubbed as u64);
         }
         if tx > 0 {
             rt.metrics
-                .egress_bytes_total
+                .bytes_total
                 .get_or_create(&EgressBytesLabels {
                     agent_id: self.agent_id.clone(),
                     host: self.host.clone(),
@@ -750,7 +749,7 @@ impl BumpedAuditCtx {
         }
         if rx > 0 {
             rt.metrics
-                .egress_bytes_total
+                .bytes_total
                 .get_or_create(&EgressBytesLabels {
                     agent_id: self.agent_id.clone(),
                     host: self.host.clone(),

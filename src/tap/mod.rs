@@ -4,7 +4,6 @@ pub mod openai;
 
 use crate::config::Protocol;
 use crate::metrics::MetricsInFlightGuard;
-use crate::store::InFlightGuard;
 use bytes::Bytes;
 use futures_util::Stream;
 use std::pin::Pin;
@@ -72,7 +71,6 @@ pub struct TapStream<S> {
     inner: Pin<Box<S>>,
     tx: Option<mpsc::Sender<StreamChunk>>,
     end_signal: Arc<StreamEndSignal>,
-    _guard: InFlightGuard,
     _metrics_guard: MetricsInFlightGuard,
     completed: bool,
 }
@@ -82,14 +80,12 @@ impl<S> TapStream<S> {
         inner: S,
         tx: mpsc::Sender<StreamChunk>,
         end_signal: Arc<StreamEndSignal>,
-        guard: InFlightGuard,
         metrics_guard: MetricsInFlightGuard,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
             tx: Some(tx),
             end_signal,
-            _guard: guard,
             _metrics_guard: metrics_guard,
             completed: false,
         }

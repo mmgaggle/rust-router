@@ -1,11 +1,11 @@
 use crate::auth::{extract_client_token, filter_query_params};
-use crate::config::{Config, Protocol, UpstreamConfig};
+use crate::config::{Protocol, RouterConfig, UpstreamConfig};
 use crate::fingerprint::{analyze_request, RequestAnalysis};
 use crate::metrics::{
-    AuthRejectionLabels, CacheHitLabels, CostLabels, LatencyLabels, RequestLabels, RouterMetrics,
-    TokenLabels, UpstreamErrorLabels, UpstreamOnlyLabels,
+    AuthRejectionLabels, CacheHitLabels, LatencyLabels, RequestLabels, RouterMetrics, TokenLabels,
+    UpstreamErrorLabels, UpstreamOnlyLabels,
 };
-use crate::store::{AuthError, Store, UsageInsert};
+use crate::store::{AuthError, Store};
 use crate::tap::{ProtocolTapper, StreamChunk, StreamEndSignal, TapStream};
 use crate::trace::{KvTraceRecord, TraceCacheMeta, TraceTimings, TraceTokens, TraceWriter};
 use crate::vault::{VaultClient, VaultError};
@@ -32,7 +32,7 @@ pub struct UpstreamRuntime {
 }
 
 pub struct AppState {
-    pub config: Config,
+    pub config: RouterConfig,
     pub vault: Arc<VaultClient>,
     pub store: Arc<Store>,
     pub trace_writer: Arc<TraceWriter>,
@@ -45,7 +45,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
-        config: Config,
+        config: RouterConfig,
         vault: Arc<VaultClient>,
         store: Arc<Store>,
         trace_writer: Arc<TraceWriter>,
@@ -162,18 +162,22 @@ async fn proxy_handler(
     };
     let protocol = upstream.cfg.protocol;
 
-    // 1. Extract disposable client credential and enforce auth, scope, budget, and concurrency.
+    // 1. Validate disposable local token and upstream scope (no rate limits or spend gates).
     let raw_token = match extract_client_token(protocol, &headers, uri.query()) {
         Some(t) => t,
         None => {
-            record_auth_rejection(&state.metrics, &upstream_name, &AuthError::MissingCredentials);
+            record_auth_rejection(
+                &state.metrics,
+                &upstream_name,
+                &AuthError::MissingCredentials,
+            );
             return auth_error_response(AuthError::MissingCredentials);
         }
     };
 
     let auth_ctx = match state
         .store
-        .authenticate_and_gate(&raw_token, &upstream_name)
+        .authenticate_router(&raw_token, &upstream_name)
         .await
     {
         Ok(ctx) => ctx,
@@ -183,7 +187,6 @@ async fn proxy_handler(
         }
     };
 
-    // Track in-flight metric from auth acceptance through full stream completion/abort.
     let metrics_in_flight_guard = state
         .metrics
         .track_in_flight(&auth_ctx.agent_id, &upstream_name);
@@ -221,7 +224,7 @@ async fn proxy_handler(
                 "upstream secret provider unavailable",
             );
         }
-        Err(VaultError::UnknownUpstream(u)) => {
+        Err(VaultError::UnknownSecret(u)) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("upstream '{}' missing from Vault map", u),
@@ -290,21 +293,19 @@ async fn proxy_handler(
         }
     }
 
-    // 6. Set up zero-buffering streaming tee + background usage/timing/trace finalizer.
+    // 6. Set up zero-buffering streaming tee + background KV trace & metrics finalizer.
     let (tx, mut rx) = mpsc::channel::<StreamChunk>(state.config.server.tap_channel_capacity);
     let end_signal = StreamEndSignal::new();
     let tap_stream = TapStream::new(
         upstream_resp.bytes_stream(),
         tx,
         end_signal.clone(),
-        auth_ctx.guard,
         metrics_in_flight_guard,
     );
 
     let state_bg = state.clone();
     let end_signal_bg = end_signal.clone();
     let request_id_bg = request_id.clone();
-    let token_hash_bg = auth_ctx.token_hash;
     let agent_id_bg = auth_ctx.agent_id;
     let upstream_name_bg = upstream_name.clone();
     let endpoint_bg = format!("/{}", rest_trimmed);
@@ -382,52 +383,11 @@ async fn proxy_handler(
             }
         };
 
-        let cost_usd = state_bg
-            .config
-            .find_pricing(protocol, &model)
-            .map(|p| {
-                p.compute_cost_usd(
-                    parsed.usage.input_uncached,
-                    parsed.usage.cache_read,
-                    parsed.usage.cache_write,
-                    parsed.usage.cache_write_5m,
-                    parsed.usage.cache_write_1h,
-                    parsed.usage.output_total,
-                )
-            })
-            .unwrap_or(0.0);
-
         let hit_ratio = if parsed.usage.input_total > 0 {
             Some(parsed.usage.cache_read as f64 / parsed.usage.input_total as f64)
         } else {
             None
         };
-
-        let usage_row = UsageInsert {
-            request_id: request_id_bg.clone(),
-            ts_start_us,
-            token_hash: token_hash_bg,
-            agent_id: agent_id_bg.clone(),
-            upstream: upstream_name_bg.clone(),
-            protocol: protocol.as_str().to_string(),
-            model: model.clone(),
-            status: status.as_u16(),
-            aborted,
-            usage_reported: parsed.usage.usage_reported,
-            input_total: parsed.usage.input_total,
-            input_uncached: parsed.usage.input_uncached,
-            cache_read: parsed.usage.cache_read,
-            cache_write: parsed.usage.cache_write,
-            output_total: parsed.usage.output_total,
-            output_thinking: parsed.usage.output_thinking,
-            t_first_token_ms,
-            t_end_ms: Some(t_end_ms),
-            cost_usd,
-        };
-
-        if let Err(err) = state_bg.store.record_usage(&usage_row).await {
-            error!(request_id = %request_id_bg, error = %err, "failed to write usage_ledger");
-        }
 
         let trace_rec = KvTraceRecord {
             schema_version: 1,
@@ -463,7 +423,6 @@ async fn proxy_handler(
                 output_total: parsed.usage.output_total,
                 output_thinking: parsed.usage.output_thinking,
             },
-            cost_usd,
             cache_meta: TraceCacheMeta {
                 hit_ratio,
                 explicit_breakpoints: analysis.explicit_breakpoints,
@@ -476,7 +435,7 @@ async fn proxy_handler(
             error!(request_id = %request_id_bg, error = %err, "failed to append KV trace JSONL");
         }
 
-        // Update Prometheus metrics
+        // Update Prometheus KV-cache & latency metrics
         let m = &state_bg.metrics;
         m.requests_total
             .get_or_create(&RequestLabels {
@@ -508,17 +467,6 @@ async fn proxy_handler(
         record_tok("output_total", parsed.usage.output_total);
         if let Some(thinking) = parsed.usage.output_thinking {
             record_tok("output_thinking", thinking);
-        }
-
-        if cost_usd > 0.0 {
-            m.cost_usd_total
-                .get_or_create(&CostLabels {
-                    agent_id: agent_id_bg.clone(),
-                    upstream: upstream_name_bg.clone(),
-                    protocol: protocol.as_str().to_string(),
-                    model: model.clone(),
-                })
-                .inc_by(cost_usd);
         }
 
         if let Some(hr) = hit_ratio {
@@ -573,7 +521,6 @@ async fn proxy_handler(
             output_total = parsed.usage.output_total,
             t_first_token_ms = ?t_first_token_ms,
             t_end_ms = t_end_ms,
-            cost_usd = cost_usd,
             "completed proxied inference request"
         );
 
@@ -615,7 +562,7 @@ fn build_upstream_headers(
         out.append(name.clone(), val.clone());
     }
 
-    // Request uncompressed upstream frames so SSE usage tapping always inspects plaintext UTF-8.
+    // Request uncompressed upstream frames so SSE tapping always inspects plaintext UTF-8.
     out.insert(
         http::header::ACCEPT_ENCODING,
         HeaderValue::from_static("identity"),
@@ -686,10 +633,7 @@ fn record_auth_rejection(metrics: &RouterMetrics, upstream: &str, err: &AuthErro
         AuthError::InvalidToken => "invalid_token",
         AuthError::Revoked => "revoked",
         AuthError::Expired => "expired",
-        AuthError::UpstreamNotAllowed(_) => "upstream_not_allowed",
-        AuthError::DailyBudgetExceeded { .. } => "daily_budget_exceeded",
-        AuthError::TotalBudgetExceeded { .. } => "total_budget_exceeded",
-        AuthError::ConcurrencyLimitExceeded { .. } => "concurrency_limit_exceeded",
+        AuthError::ScopeDenied(_) => "scope_denied",
         AuthError::Internal(_) => "internal_error",
     };
     metrics
@@ -707,10 +651,7 @@ fn auth_error_response(err: AuthError) -> Response {
         | AuthError::InvalidToken
         | AuthError::Revoked
         | AuthError::Expired => StatusCode::UNAUTHORIZED,
-        AuthError::UpstreamNotAllowed(_) => StatusCode::FORBIDDEN,
-        AuthError::DailyBudgetExceeded { .. }
-        | AuthError::TotalBudgetExceeded { .. }
-        | AuthError::ConcurrencyLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
+        AuthError::ScopeDenied(_) => StatusCode::FORBIDDEN,
         AuthError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     json_error(status, &err.to_string())

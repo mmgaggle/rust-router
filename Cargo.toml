@@ -2,7 +2,15 @@
 name = "rust-router"
 version = "0.1.0"
 edition = "2021"
-description = "Cache-preserving native pass-through LLM proxy with Vault-only secrets, rustls TLS termination, and blake3 KV-cache tracing."
+description = "Cache-preserving native pass-through LLM proxy (rust-router) and Vault-backed HTTPS egress proxy (rust-egress)."
+
+[[bin]]
+name = "rust-router"
+path = "src/bin/rust-router.rs"
+
+[[bin]]
+name = "rust-egress"
+path = "src/bin/rust-egress.rs"
 
 [dependencies]
 anyhow = "1"

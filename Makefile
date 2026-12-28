@@ -6,7 +6,7 @@ PODMAN_RUN  = podman run --rm \
 	-w /work \
 	$(RUST_IMAGE)
 
-.PHONY: check test clippy fmt build release image
+.PHONY: check test clippy fmt build release image-router image-egress images
 
 check:
 	$(PODMAN_RUN) cargo check --all-targets
@@ -21,10 +21,15 @@ fmt:
 	$(PODMAN_RUN) sh -c 'rustup component add rustfmt && cargo fmt --all'
 
 build:
-	$(PODMAN_RUN) cargo build
+	$(PODMAN_RUN) cargo build --bins
 
 release:
-	$(PODMAN_RUN) cargo build --release
+	$(PODMAN_RUN) cargo build --release --bins
 
-image:
-	podman build -t rust-router:latest -f Containerfile .
+image-router:
+	podman build --target runtime-router -t rust-router:latest -f Containerfile .
+
+image-egress:
+	podman build --target runtime-egress -t rust-egress:latest -f Containerfile .
+
+images: image-router image-egress

@@ -1,0 +1,72 @@
+# Example configuration for `rust-router` (LLM Pass-Through Proxy + KV Trace Collector)
+# Upstream API keys and the blake3 trace salt are ALWAYS loaded from HashiCorp Vault.
+
+[server]
+listen_addr = "0.0.0.0:8443"
+max_body_bytes = 33554432          # 32 MiB
+upstream_connect_timeout_secs = 15
+upstream_idle_timeout_secs = 300   # Idle timeout between streaming chunks
+tap_channel_capacity = 256
+
+[server.tls]
+cert_pem_path = "/etc/rust-router/tls/server.crt"
+key_pem_path = "/etc/rust-router/tls/server.key"
+# Optional: enforce mTLS from agent hosts in addition to disposable tokens
+# client_ca_pem_path = "/etc/rust-router/tls/agent-client-ca.crt"
+
+[vault]
+addr = "http://127.0.0.1:8200"
+# ca_cert_pem_path = "/etc/rust-router/tls/vault-ca.crt"
+kv_mount = "secret"
+cache_ttl_secs = 300
+hard_expiry_secs = 900
+# 64-character hex string (32 bytes) stored in Vault KV v2 for keyed blake3 prefix hashes
+trace_salt_path = "rust-router/trace-salt"
+trace_salt_field = "salt_hex"
+
+[vault.auth]
+method = "app_role"
+mount = "approle"
+role_id_file = "/etc/rust-router/vault/role_id"       # chmod 0600
+secret_id_file = "/etc/rust-router/vault/secret_id"   # chmod 0600
+
+# Alternative: Vault Agent token sink
+# [vault.auth]
+# method = "token_file"
+# token_file = "/run/vault-agent/token"               # chmod 0600 or 0640
+
+[storage]
+sqlite_path = "/var/lib/rust-router/router.db"
+trace_dir = "/var/lib/rust-router/traces"
+block_bytes = 512
+
+# Prometheus /metrics endpoint (bind to 127.0.0.1 or Broker-only admin interface, NEVER Agent VLAN)
+[metrics]
+enabled = true
+listen_addr = "127.0.0.1:9090"
+
+# Declarative native pass-through upstreams (zero schema translation)
+[upstreams.anthropic]
+protocol = "anthropic"
+base_url = "https://api.anthropic.com"
+vault_secret_path = "rust-router/providers/anthropic"
+vault_secret_field = "api_key"
+
+[upstreams.gemini]
+protocol = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+vault_secret_path = "rust-router/providers/gemini"
+vault_secret_field = "api_key"
+
+[upstreams.openai]
+protocol = "openai"
+base_url = "https://api.openai.com"
+vault_secret_path = "rust-router/providers/openai"
+vault_secret_field = "api_key"
+
+# Add any OpenAI-compatible backend (vLLM, SGLang, OpenRouter) without code changes:
+# [upstreams.local-vllm]
+# protocol = "openai"
+# base_url = "http://10.20.0.50:8000"
+# vault_secret_path = "rust-router/providers/local-vllm"
+# vault_secret_field = "api_key"

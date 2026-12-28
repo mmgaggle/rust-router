@@ -6,8 +6,8 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, IsCa, KeyPair, SanType};
 use rust_router::config::{
-    Config, MetricsConfig, ModelPricing, Protocol, ServerConfig, StorageConfig, TlsConfig,
-    UpstreamConfig, VaultAuthConfig, VaultConfig,
+    EgressAppConfig, MetricsConfig, Protocol, RouterConfig, RouterStorageConfig, RouterVaultConfig,
+    ServerConfig, TlsConfig, UpstreamConfig, VaultAuthConfig, VaultBaseConfig,
 };
 use rust_router::metrics::{serve_metrics, RouterMetrics};
 use rust_router::proxy::{build_router, AppState};
@@ -203,7 +203,7 @@ fn read_all_traces(trace_dir: &std::path::Path) -> Vec<KvTraceRecord> {
 }
 
 #[tokio::test]
-async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
+async fn end_to_end_tls_vault_passthrough_kv_traces_and_metrics() {
     install_crypto_provider();
     let tmp = TempDir::new().unwrap();
     let (ca_pem, cert_path, key_path) = generate_test_ca_and_server_certs(&tmp);
@@ -336,40 +336,8 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
         },
     );
 
-    let mut pricing = HashMap::new();
-    pricing.insert(
-        "anthropic:claude-sonnet-4".into(),
-        ModelPricing {
-            input_per_mtok: 3.0,
-            cache_read_per_mtok: 0.30,
-            cache_write_5m_per_mtok: 3.75,
-            cache_write_1h_per_mtok: Some(6.0),
-            output_per_mtok: 15.0,
-        },
-    );
-    pricing.insert(
-        "gemini:gemini-2.5-pro".into(),
-        ModelPricing {
-            input_per_mtok: 1.25,
-            cache_read_per_mtok: 0.31,
-            cache_write_5m_per_mtok: 0.0,
-            cache_write_1h_per_mtok: None,
-            output_per_mtok: 10.0,
-        },
-    );
-    pricing.insert(
-        "openai:gpt-5".into(),
-        ModelPricing {
-            input_per_mtok: 1.25,
-            cache_read_per_mtok: 0.125,
-            cache_write_5m_per_mtok: 0.0,
-            cache_write_1h_per_mtok: None,
-            output_per_mtok: 10.0,
-        },
-    );
-
     let trace_dir = tmp.path().join("traces");
-    let mut cfg = Config {
+    let mut cfg = RouterConfig {
         server: ServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             tls: TlsConfig {
@@ -382,21 +350,23 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
             upstream_idle_timeout_secs: 30,
             tap_channel_capacity: 64,
         },
-        vault: VaultConfig {
-            addr: format!("http://{}", vault_addr),
-            ca_cert_pem_path: None,
-            kv_mount: "secret".into(),
-            auth: VaultAuthConfig::AppRole {
-                mount: "approle".into(),
-                role_id_file: role_file,
-                secret_id_file: secret_file,
+        vault: RouterVaultConfig {
+            base: VaultBaseConfig {
+                addr: format!("http://{}", vault_addr),
+                ca_cert_pem_path: None,
+                kv_mount: "secret".into(),
+                auth: VaultAuthConfig::AppRole {
+                    mount: "approle".into(),
+                    role_id_file: role_file,
+                    secret_id_file: secret_file,
+                },
+                cache_ttl_secs: 300,
+                hard_expiry_secs: 900,
             },
-            cache_ttl_secs: 300,
-            hard_expiry_secs: 900,
             trace_salt_path: "rust-router/trace-salt".into(),
             trace_salt_field: "salt_hex".into(),
         },
-        storage: StorageConfig {
+        storage: RouterStorageConfig {
             sqlite_path: tmp.path().join("router.db"),
             trace_dir: trace_dir.clone(),
             block_bytes: 128,
@@ -405,22 +375,14 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
             enabled: true,
             listen_addr: "127.0.0.1:0".parse().unwrap(),
         }),
-        egress: None,
         upstreams,
-        pricing,
     };
     cfg.normalize_and_validate().unwrap();
 
     let (tls_config, _) = build_tls_config(&cfg.server.tls).unwrap();
     let metrics = RouterMetrics::new();
-    let vault = VaultClient::new(
-        cfg.vault.clone(),
-        &cfg.upstreams,
-        None,
-        Some(metrics.clone()),
-    )
-    .unwrap();
-    let salt = vault.startup_verify().await.unwrap();
+    let vault = VaultClient::for_router(&cfg.vault, &cfg.upstreams, Some(metrics.clone())).unwrap();
+    let salt = vault.startup_verify_router().await.unwrap();
     let store = Store::open(&cfg.storage.sqlite_path).await.unwrap();
     let trace_writer = TraceWriter::open(cfg.storage.trace_dir.clone()).unwrap();
     let app_state = AppState::new(
@@ -454,20 +416,16 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
         .await;
     });
 
-    // Build an HTTPS client trusting only our ephemeral test CA!
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_pem(&ca_pem).unwrap())
         .build()
         .unwrap();
 
     // Issue disposable tokens
-    let (claude_tok, _) = store
+    let (claude_tok, claude_rec) = store
         .create_token(CreateTokenParams {
             agent_id: "claude-host-01".into(),
             allowed_upstreams: vec!["anthropic".into()],
-            daily_budget_usd: Some(5.0),
-            total_budget_usd: None,
-            max_in_flight: Some(4),
             ttl_secs: Some(3600),
         })
         .await
@@ -477,16 +435,12 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
         .create_token(CreateTokenParams {
             agent_id: "agy-host-01".into(),
             allowed_upstreams: vec!["gemini".into(), "openai".into()],
-            daily_budget_usd: Some(5.0),
-            total_budget_usd: None,
-            max_in_flight: None,
             ttl_secs: Some(3600),
         })
         .await
         .unwrap();
 
     // --- Test A: Anthropic Turn 1 + Turn 2 raw-bytes pass-through & shared blake3 prefix ---
-    // Intentionally use non-alphabetical keys and custom spacing to verify ZERO re-serialization!
     let long_sys = "System instructions with tool definitions and rules. ".repeat(10);
     let raw_turn1 = format!(
         r#"{{  "z_preserve_order": 1, "model": "claude-sonnet-4-20250514", "stream": true, "system": [{{"type": "text", "text": "{}", "cache_control": {{"type": "ephemeral"}}}}], "messages": [{{"role": "user", "content": "Inspect Cargo.toml"}}] }}"#,
@@ -501,7 +455,10 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
         .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
         .header("authorization", format!("Bearer {}", claude_tok))
         .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "prompt-caching-2024-07-31,extended-cache-ttl-2025-04-11")
+        .header(
+            "anthropic-beta",
+            "prompt-caching-2024-07-31,extended-cache-ttl-2025-04-11",
+        )
         .header("content-type", "application/json")
         .body(raw_turn1.clone())
         .send()
@@ -515,7 +472,10 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
         .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
         .header("authorization", format!("Bearer {}", claude_tok))
         .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "prompt-caching-2024-07-31,extended-cache-ttl-2025-04-11")
+        .header(
+            "anthropic-beta",
+            "prompt-caching-2024-07-31,extended-cache-ttl-2025-04-11",
+        )
         .header("content-type", "application/json")
         .body(raw_turn2.clone())
         .send()
@@ -524,7 +484,7 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
     assert_eq!(r2.status(), StatusCode::OK);
     let _ = r2.text().await.unwrap();
 
-    // Verify exact raw-byte pass-through & header preservation on upstream!
+    // Verify exact raw-byte pass-through & header preservation upstream
     {
         let cap = anthropic_state.captured.lock().unwrap();
         assert_eq!(cap.len(), 2);
@@ -601,8 +561,7 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
         );
     }
 
-    // --- Test D: Scope enforcement, revocation & budget enforcement ---
-    // claude_tok is scoped only to "anthropic" -> calling /gemini returns 403
+    // --- Test D: Scope enforcement & token revocation ---
     let r_scope = client
         .post(format!(
             "https://{}/gemini/v1beta/models/gemini-2.5-pro:generateContent",
@@ -615,56 +574,21 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
         .unwrap();
     assert_eq!(r_scope.status(), StatusCode::FORBIDDEN);
 
-    // Budget cap: create a tiny $0.001 token, let 1 Anthropic request finish ($0.038 > $0.001),
-    // wait for ledger commit, then next request must fail with 429 BEFORE touching upstream!
-    let (tiny_tok, tiny_rec) = store
-        .create_token(CreateTokenParams {
-            agent_id: "budget-bot".into(),
-            allowed_upstreams: vec!["anthropic".into()],
-            daily_budget_usd: Some(0.001),
-            total_budget_usd: None,
-            max_in_flight: None,
-            ttl_secs: None,
-        })
-        .await
-        .unwrap();
-
-    let rb1 = client
-        .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
-        .header("authorization", format!("Bearer {}", tiny_tok))
-        .body(raw_turn1.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rb1.status(), StatusCode::OK);
-    let _ = rb1.text().await.unwrap();
-    app_state.drain_traces().await;
-
-    let rb2 = client
-        .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
-        .header("authorization", format!("Bearer {}", tiny_tok))
-        .body(raw_turn1.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rb2.status(), StatusCode::TOO_MANY_REQUESTS);
-
-    // Revoke token -> 401
-    let revoked = store.revoke_token(&tiny_rec.token_prefix).await.unwrap();
+    let revoked = store.revoke_token(&claude_rec.token_prefix).await.unwrap();
     assert_eq!(revoked, 1);
-    let rb3 = client
+    let r_revoked = client
         .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
-        .header("authorization", format!("Bearer {}", tiny_tok))
+        .header("authorization", format!("Bearer {}", claude_tok))
         .body(raw_turn1)
         .send()
         .await
         .unwrap();
-    assert_eq!(rb3.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r_revoked.status(), StatusCode::UNAUTHORIZED);
 
     // Drain all background traces and verify JSONL KV trace records!
     app_state.drain_traces().await;
     let traces = read_all_traces(&trace_dir);
-    assert_eq!(traces.len(), 5); // 2 claude + 1 gemini + 1 openai + 1 budget-bot
+    assert_eq!(traces.len(), 4); // 2 claude + 1 gemini + 1 openai
 
     let claude_traces: Vec<&KvTraceRecord> = traces
         .iter()
@@ -687,7 +611,6 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
     assert!(claude_traces[0].timings.t_first_token_ms.is_some());
     assert!(claude_traces[0].timings.t_first_visible_ms.is_some());
 
-    // Leading blake3 block_ids must match across Turn 1 and Turn 2!
     let b1 = &claude_traces[0].cache_meta.block_ids;
     let b2 = &claude_traces[1].cache_meta.block_ids;
     assert!(b1.len() >= 4);
@@ -695,7 +618,6 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
     let shared_full_blocks = b1.len() - 1;
     assert_eq!(&b1[..shared_full_blocks], &b2[..shared_full_blocks]);
 
-    // Verify Gemini trace math
     let gem = traces.iter().find(|t| t.protocol == "gemini").unwrap();
     assert_eq!(gem.model, "gemini-2.5-pro");
     assert_eq!(gem.tokens.input_total, 10000);
@@ -704,7 +626,6 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
     assert_eq!(gem.tokens.output_thinking, Some(300));
     assert_eq!(gem.tokens.output_total, 420);
 
-    // Verify OpenAI Responses API trace math
     let oai = traces.iter().find(|t| t.protocol == "openai").unwrap();
     assert_eq!(oai.model, "gpt-5");
     assert_eq!(oai.tokens.input_total, 20000);
@@ -713,7 +634,7 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
     assert_eq!(oai.tokens.output_thinking, Some(200));
     assert_eq!(oai.tokens.output_total, 500);
 
-    // Scrape Prometheus /metrics endpoint and verify OpenMetrics output!
+    // Scrape Prometheus /metrics endpoint and verify clean router-only OpenMetrics output
     let scrape = reqwest::get(format!("http://{}/metrics", metrics_addr))
         .await
         .unwrap();
@@ -722,19 +643,21 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
     assert!(prom_text.contains("rust_router_requests_total"));
     assert!(prom_text.contains("rust_router_tokens_total"));
     assert!(prom_text.contains("kind=\"cache_read\""));
-    assert!(prom_text.contains("rust_router_cost_usd_total"));
+    assert!(!prom_text.contains("cost_usd"));
+    assert!(!prom_text.contains("egress"));
     assert!(prom_text.contains("rust_router_cache_hit_ratio_bucket"));
     assert!(prom_text.contains("rust_router_ttft_seconds_bucket"));
     assert!(prom_text.contains("rust_router_first_visible_seconds_bucket"));
     assert!(prom_text.contains("rust_router_request_duration_seconds_bucket"));
     assert!(prom_text.contains("rust_router_tpot_seconds_bucket"));
-    assert!(prom_text.contains("reason=\"upstream_not_allowed\""));
-    assert!(prom_text.contains("reason=\"daily_budget_exceeded\""));
+    assert!(prom_text.contains("reason=\"scope_denied\""));
     assert!(prom_text.contains("reason=\"revoked\""));
     assert!(prom_text.contains("rust_router_vault_refresh_total"));
     assert!(prom_text.contains("outcome=\"ok\""));
     assert!(
-        prom_text.contains("rust_router_in_flight_requests{agent_id=\"claude-host-01\",upstream=\"anthropic\"} 0"),
+        prom_text.contains(
+            "rust_router_in_flight_requests{agent_id=\"claude-host-01\",upstream=\"anthropic\"} 0"
+        ),
         "expected claude-host-01 in_flight gauge to return to 0:\n{}",
         prom_text
     );
@@ -751,20 +674,22 @@ async fn vault_refuses_world_readable_auth_file_and_fails_closed() {
     let tmp = TempDir::new().unwrap();
     let role_file = tmp.path().join("role_id");
     let secret_file = tmp.path().join("secret_id");
-    write_secret_file(&role_file, "role-1", 0o644); // intentionally world-readable
+    write_secret_file(&role_file, "role-1", 0o644);
     write_secret_file(&secret_file, "secret-1", 0o600);
 
-    let vault_cfg = VaultConfig {
-        addr: "http://127.0.0.1:1".into(),
-        ca_cert_pem_path: None,
-        kv_mount: "secret".into(),
-        auth: VaultAuthConfig::AppRole {
-            mount: "approle".into(),
-            role_id_file: role_file,
-            secret_id_file: secret_file,
+    let vault_cfg = RouterVaultConfig {
+        base: VaultBaseConfig {
+            addr: "http://127.0.0.1:1".into(),
+            ca_cert_pem_path: None,
+            kv_mount: "secret".into(),
+            auth: VaultAuthConfig::AppRole {
+                mount: "approle".into(),
+                role_id_file: role_file,
+                secret_id_file: secret_file,
+            },
+            cache_ttl_secs: 60,
+            hard_expiry_secs: 120,
         },
-        cache_ttl_secs: 60,
-        hard_expiry_secs: 120,
         trace_salt_path: "rust-router/trace-salt".into(),
         trace_salt_field: "salt_hex".into(),
     };
@@ -779,8 +704,8 @@ async fn vault_refuses_world_readable_auth_file_and_fails_closed() {
         },
     )]);
 
-    let vc = VaultClient::new(vault_cfg, &upstreams, None, None).unwrap();
-    let err = vc.startup_verify().await.unwrap_err();
+    let vc = VaultClient::for_router(&vault_cfg, &upstreams, None).unwrap();
+    let err = vc.startup_verify_router().await.unwrap_err();
     assert!(
         err.to_string().contains("world-accessible"),
         "unexpected error: {}",
@@ -789,28 +714,31 @@ async fn vault_refuses_world_readable_auth_file_and_fails_closed() {
 }
 
 #[tokio::test]
-async fn config_example_toml_parses_and_validates() {
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
-    let cfg = Config::from_file(&example).expect("config.example.toml must parse and validate");
-    assert!(cfg.upstreams.contains_key("anthropic"));
-    assert!(cfg.upstreams.contains_key("gemini"));
-    assert!(cfg.upstreams.contains_key("openai"));
-    assert!(cfg.metrics.as_ref().is_some_and(|m| m.enabled));
-    let egr = cfg.egress.as_ref().expect("egress section in example config");
-    assert!(egr.enabled);
-    assert!(egr.hosts.contains_key("github_api"));
-    assert!(egr.hosts.contains_key("github_git"));
-    assert!(egr.hosts.contains_key("github_objects"));
-    assert!(egr.hosts.contains_key("ceph_tracker"));
+async fn example_router_and_egress_configs_parse_and_validate() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let router_cfg = RouterConfig::from_file(&manifest_dir.join("config.router.example.toml"))
+        .expect("config.router.example.toml must parse and validate");
+    assert!(router_cfg.upstreams.contains_key("anthropic"));
+    assert!(router_cfg.upstreams.contains_key("gemini"));
+    assert!(router_cfg.upstreams.contains_key("openai"));
+    assert!(router_cfg.metrics.as_ref().is_some_and(|m| m.enabled));
+
+    let egress_cfg = EgressAppConfig::from_file(&manifest_dir.join("config.egress.example.toml"))
+        .expect("config.egress.example.toml must parse and validate");
+    assert!(egress_cfg.egress.hosts.contains_key("github_api"));
+    assert!(egress_cfg.egress.hosts.contains_key("github_git"));
+    assert!(egress_cfg.egress.hosts.contains_key("github_objects"));
+    assert!(egress_cfg.egress.hosts.contains_key("ceph_tracker"));
+    assert!(egress_cfg.metrics.as_ref().is_some_and(|m| m.enabled));
 }
 
 #[tokio::test]
-async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace() {
+async fn mid_stream_abort_and_tls_cert_reload_record_partial_kv_trace() {
     install_crypto_provider();
     let tmp = TempDir::new().unwrap();
     let (ca_pem, cert_path, key_path) = generate_test_ca_and_server_certs(&tmp);
 
-    // Mock Vault using TokenFile auth (Vault Agent sink path)
     let mut vault_secrets: HashMap<String, HashMap<String, String>> = HashMap::new();
     vault_secrets.insert(
         "rust-router/providers/anthropic".into(),
@@ -839,9 +767,6 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
     let token_file = tmp.path().join("vault_token");
     write_secret_file(&token_file, "hvs.vault-agent-sink-token\n", 0o640);
 
-    // Slow streaming mock Anthropic upstream that emits message_start immediately,
-    // pauses 150ms (long enough for a concurrent request to hit max_in_flight=1),
-    // then finishes with message_delta.
     let slow_upstream = Router::new().route(
         "/*rest",
         any(|| async {
@@ -854,7 +779,7 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
                         1,
                     )),
                     1 => {
-                        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                         Some((
                             Ok::<_, std::io::Error>(Bytes::from_static(
                                 b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n",
@@ -875,7 +800,7 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
     let upstream_addr = spawn_http(slow_upstream).await;
 
     let trace_dir = tmp.path().join("traces");
-    let mut cfg = Config {
+    let mut cfg = RouterConfig {
         server: ServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             tls: TlsConfig {
@@ -888,23 +813,24 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
             upstream_idle_timeout_secs: 30,
             tap_channel_capacity: 32,
         },
-        vault: VaultConfig {
-            addr: format!("http://{}", vault_addr),
-            ca_cert_pem_path: None,
-            kv_mount: "secret".into(),
-            auth: VaultAuthConfig::TokenFile { token_file },
-            cache_ttl_secs: 300,
-            hard_expiry_secs: 900,
+        vault: RouterVaultConfig {
+            base: VaultBaseConfig {
+                addr: format!("http://{}", vault_addr),
+                ca_cert_pem_path: None,
+                kv_mount: "secret".into(),
+                auth: VaultAuthConfig::TokenFile { token_file },
+                cache_ttl_secs: 300,
+                hard_expiry_secs: 900,
+            },
             trace_salt_path: "rust-router/trace-salt".into(),
             trace_salt_field: "salt_hex".into(),
         },
-        storage: StorageConfig {
+        storage: RouterStorageConfig {
             sqlite_path: tmp.path().join("router.db"),
             trace_dir: trace_dir.clone(),
             block_bytes: 128,
         },
         metrics: None,
-        egress: None,
         upstreams: HashMap::from([(
             "anthropic".into(),
             UpstreamConfig {
@@ -915,23 +841,15 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
                 ca_cert_pem_path: None,
             },
         )]),
-        pricing: HashMap::new(),
     };
     cfg.normalize_and_validate().unwrap();
 
     let (tls_config, resolver) = build_tls_config(&cfg.server.tls).unwrap();
-    // Exercise live TLS certificate hot reload (SIGHUP handler path)
     resolver.reload().unwrap();
 
     let metrics = RouterMetrics::new();
-    let vault = VaultClient::new(
-        cfg.vault.clone(),
-        &cfg.upstreams,
-        None,
-        Some(metrics.clone()),
-    )
-    .unwrap();
-    let salt = vault.startup_verify().await.unwrap();
+    let vault = VaultClient::for_router(&cfg.vault, &cfg.upstreams, Some(metrics.clone())).unwrap();
+    let salt = vault.startup_verify_router().await.unwrap();
     let store = Store::open(&cfg.storage.sqlite_path).await.unwrap();
     let trace_writer = TraceWriter::open(cfg.storage.trace_dir.clone()).unwrap();
     let app_state = AppState::new(
@@ -962,11 +880,8 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
 
     let (tok, _) = store
         .create_token(CreateTokenParams {
-            agent_id: "concurrency-agent".into(),
+            agent_id: "abort-agent".into(),
             allowed_upstreams: vec!["anthropic".into()],
-            daily_budget_usd: None,
-            total_budget_usd: None,
-            max_in_flight: Some(1),
             ttl_secs: None,
         })
         .await
@@ -974,7 +889,6 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
 
     let req_body = r#"{"model":"claude-sonnet-4","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
 
-    // Start slow streaming request 1 and read headers + first chunk, holding stream open.
     let mut r1 = client
         .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
         .header("authorization", format!("Bearer {}", tok))
@@ -988,7 +902,10 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
         .unwrap()
         .contains("message_start"));
 
-    // While r1 is in-flight, request 2 must be rejected with 429 due to max_in_flight = 1.
+    // Drop mid-stream -> records aborted = true with partial input/cache tokens
+    drop(r1);
+    app_state.drain_traces().await;
+
     let r2 = client
         .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
         .header("authorization", format!("Bearer {}", tok))
@@ -996,22 +913,8 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
         .send()
         .await
         .unwrap();
-    assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
-
-    // Drop r1 mid-stream to verify client-abort detection, partial usage capture, and InFlightGuard release!
-    drop(r1);
-    app_state.drain_traces().await;
-
-    // Now request 3 succeeds cleanly (proving InFlightGuard was released on abort).
-    let r3 = client
-        .post(format!("https://{}/anthropic/v1/messages", proxy_addr))
-        .header("authorization", format!("Bearer {}", tok))
-        .body(req_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r3.status(), StatusCode::OK);
-    let _ = r3.text().await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let _ = r2.text().await.unwrap();
     app_state.drain_traces().await;
 
     let traces = read_all_traces(&trace_dir);
@@ -1024,13 +927,6 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
     assert_eq!(clean_rec.tokens.cache_read, 4500);
     assert_eq!(clean_rec.tokens.output_total, 42);
 
-    // Verify stats query reflects both requests
-    let stats = store.query_stats(Some(1)).await.unwrap();
-    assert_eq!(stats.len(), 1);
-    assert_eq!(stats[0].requests, 2);
-    assert_eq!(stats[0].cache_read, 9000);
-
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
 }
-
