@@ -1,0 +1,9 @@
+.git
+target
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+config.toml
+docs
+deploy
