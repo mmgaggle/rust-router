@@ -405,6 +405,7 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
             enabled: true,
             listen_addr: "127.0.0.1:0".parse().unwrap(),
         }),
+        egress: None,
         upstreams,
         pricing,
     };
@@ -412,7 +413,13 @@ async fn end_to_end_tls_vault_passthrough_cache_and_budgets() {
 
     let (tls_config, _) = build_tls_config(&cfg.server.tls).unwrap();
     let metrics = RouterMetrics::new();
-    let vault = VaultClient::new(cfg.vault.clone(), &cfg.upstreams, Some(metrics.clone())).unwrap();
+    let vault = VaultClient::new(
+        cfg.vault.clone(),
+        &cfg.upstreams,
+        None,
+        Some(metrics.clone()),
+    )
+    .unwrap();
     let salt = vault.startup_verify().await.unwrap();
     let store = Store::open(&cfg.storage.sqlite_path).await.unwrap();
     let trace_writer = TraceWriter::open(cfg.storage.trace_dir.clone()).unwrap();
@@ -772,7 +779,7 @@ async fn vault_refuses_world_readable_auth_file_and_fails_closed() {
         },
     )]);
 
-    let vc = VaultClient::new(vault_cfg, &upstreams, None).unwrap();
+    let vc = VaultClient::new(vault_cfg, &upstreams, None, None).unwrap();
     let err = vc.startup_verify().await.unwrap_err();
     assert!(
         err.to_string().contains("world-accessible"),
@@ -789,6 +796,12 @@ async fn config_example_toml_parses_and_validates() {
     assert!(cfg.upstreams.contains_key("gemini"));
     assert!(cfg.upstreams.contains_key("openai"));
     assert!(cfg.metrics.as_ref().is_some_and(|m| m.enabled));
+    let egr = cfg.egress.as_ref().expect("egress section in example config");
+    assert!(egr.enabled);
+    assert!(egr.hosts.contains_key("github_api"));
+    assert!(egr.hosts.contains_key("github_git"));
+    assert!(egr.hosts.contains_key("github_objects"));
+    assert!(egr.hosts.contains_key("ceph_tracker"));
 }
 
 #[tokio::test]
@@ -891,6 +904,7 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
             block_bytes: 128,
         },
         metrics: None,
+        egress: None,
         upstreams: HashMap::from([(
             "anthropic".into(),
             UpstreamConfig {
@@ -910,7 +924,13 @@ async fn concurrency_limit_and_mid_stream_abort_release_guard_and_record_trace()
     resolver.reload().unwrap();
 
     let metrics = RouterMetrics::new();
-    let vault = VaultClient::new(cfg.vault.clone(), &cfg.upstreams, Some(metrics.clone())).unwrap();
+    let vault = VaultClient::new(
+        cfg.vault.clone(),
+        &cfg.upstreams,
+        None,
+        Some(metrics.clone()),
+    )
+    .unwrap();
     let salt = vault.startup_verify().await.unwrap();
     let store = Store::open(&cfg.storage.sqlite_path).await.unwrap();
     let trace_writer = TraceWriter::open(cfg.storage.trace_dir.clone()).unwrap();

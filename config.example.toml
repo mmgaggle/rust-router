@@ -97,3 +97,85 @@ input_per_mtok = 1.25
 cache_read_per_mtok = 0.125
 cache_write_5m_per_mtok = 0.0
 output_per_mtok = 10.00
+
+# ==============================================================================
+# Optional HTTPS Egress Intercepting Proxy (Splice-by-Default / Vault Injection)
+# Supports arbitrary CLIs (`gh`, `git` over HTTPS, `curl` -> tracker.ceph.io)
+# without ever placing real credentials on agent hosts.
+# ==============================================================================
+[egress]
+enabled = true
+listen_addr = "0.0.0.0:3128"
+require_proxy_auth = true
+# Agent-VLAN MITM CA cert & private key stored exclusively in HashiCorp Vault KV v2
+vault_ca_path = "rust-router/egress-ca"
+vault_ca_cert_field = "cert_pem"
+vault_ca_key_field = "key_pem"
+leaf_cert_ttl_secs = 86400
+
+# --- GitHub CLI (`gh`) REST + GraphQL ---
+[egress.hosts.github_api]
+host = "api.github.com"
+mode = "bump"
+allow = [
+    { methods = ["GET", "HEAD"], path_regex = "^/(user|users/[^/]+|orgs/[^/]+|search/.*|repos/[^/]+/[^/]+(/.*)?)$" },
+    { methods = ["POST", "PATCH", "PUT"], path_regex = "^/repos/mmgaggle/[^/]+/(issues|pulls|git|merges|labels|releases|check-runs)(/.*)?$" },
+    # `gh` relies heavily on POST /graphql; scope the Vault fine-grained PAT to allowed repos!
+    { methods = ["POST"], path_regex = "^/graphql$" },
+]
+deny = [
+    { methods = ["*"], path_regex = "^/gists(/.*)?$" },
+    { methods = ["DELETE"], path_regex = "^/repos/[^/]+/[^/]+/?$" },
+    { methods = ["PUT", "DELETE", "PATCH"], path_regex = "^/repos/[^/]+/[^/]+/branches/[^/]+/protection(/.*)?$" },
+]
+inject = [
+    { handle = "vh_github", vault_secret_path = "rust-router/egress/github", vault_secret_field = "token", location = "header", header = "authorization" },
+]
+
+# --- Git over HTTPS (`github.com`) ---
+[egress.hosts.github_git]
+host = "github.com"
+mode = "bump"
+allow = [
+    # Read-only clone/fetch from mmgaggle/* and ceph/*
+    { methods = ["GET"], path_regex = "^/(mmgaggle|ceph)/[^/]+(\\.git)?/info/refs$", query_regex = "^service=git-upload-pack$" },
+    { methods = ["POST"], path_regex = "^/(mmgaggle|ceph)/[^/]+(\\.git)?/git-upload-pack$" },
+    # Push (`git-receive-pack`) restricted strictly to mmgaggle/* repositories
+    { methods = ["GET"], path_regex = "^/mmgaggle/[^/]+(\\.git)?/info/refs$", query_regex = "^service=git-receive-pack$" },
+    { methods = ["POST"], path_regex = "^/mmgaggle/[^/]+(\\.git)?/git-receive-pack$" },
+]
+deny = [
+    { methods = ["*"], path_regex = "^/settings(/.*)?$" },
+]
+inject = [
+    # Standard `git` credential helper sends `Authorization: Basic base64(x-access-token:vh_github)`
+    { handle = "vh_github", vault_secret_path = "rust-router/egress/github", vault_secret_field = "token", location = "basic_auth_password" },
+    { handle = "vh_github", vault_secret_path = "rust-router/egress/github", vault_secret_field = "token", location = "header", header = "authorization" },
+]
+
+# --- GitHub read-only asset & raw redirects (pure TCP splice, zero MITM, zero secret injection) ---
+[egress.hosts.github_objects]
+host = "objects.githubusercontent.com"
+mode = "splice"
+
+[egress.hosts.github_raw]
+host = "raw.githubusercontent.com"
+mode = "splice"
+
+# --- Ceph Redmine Tracker (`tracker.ceph.io`) ---
+[egress.hosts.ceph_tracker]
+host = "tracker.ceph.io"
+mode = "bump"
+allow = [
+    { methods = ["GET", "HEAD"], path_regex = "^/(issues|projects|versions|issue_statuses|trackers|queries|search|users|attachments|enumerations)(/.*|\\.json)?$" },
+    { methods = ["POST", "PUT"], path_regex = "^/issues(/[0-9]+)?\\.json$" },
+]
+deny = [
+    { methods = ["DELETE"], path_regex = "^/.*$" },
+    { methods = ["*"], path_regex = "^/(admin|settings|roles|workflows)(/.*)?$" },
+]
+inject = [
+    { handle = "vh_redmine", vault_secret_path = "rust-router/egress/ceph-tracker", vault_secret_field = "api_key", location = "header", header = "x-redmine-api-key" },
+    { handle = "vh_redmine", vault_secret_path = "rust-router/egress/ceph-tracker", vault_secret_field = "api_key", location = "query_param", param = "key" },
+    { handle = "vh_redmine", vault_secret_path = "rust-router/egress/ceph-tracker", vault_secret_field = "api_key", location = "basic_auth_username" },
+]

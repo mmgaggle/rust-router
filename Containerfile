@@ -35,7 +35,7 @@ RUN groupadd --system --gid 10001 rust-router \
 
 COPY --from=builder /work/target/release/rust-router /usr/local/bin/rust-router
 
-EXPOSE 8443 9090
+EXPOSE 8443 3128 9090
 VOLUME ["/var/lib/rust-router"]
 
 USER 10001:10001

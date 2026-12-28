@@ -8,3 +8,11 @@ path "secret/data/rust-router/providers/*" {
 path "secret/data/rust-router/trace-salt" {
   capabilities = ["read"]
 }
+
+path "secret/data/rust-router/egress/*" {
+  capabilities = ["read"]
+}
+
+path "secret/data/rust-router/egress-ca" {
+  capabilities = ["read"]
+}

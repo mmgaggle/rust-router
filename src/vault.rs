@@ -1,4 +1,4 @@
-use crate::config::{UpstreamConfig, VaultAuthConfig, VaultConfig};
+use crate::config::{EgressConfig, UpstreamConfig, VaultAuthConfig, VaultConfig};
 use crate::metrics::RouterMetrics;
 use anyhow::{anyhow, Context, Result};
 use reqwest::StatusCode;
@@ -33,17 +33,25 @@ struct VaultSession {
     lease_duration: Option<Duration>,
 }
 
-struct UpstreamSecretSpec {
+#[derive(Clone)]
+pub struct EgressCaBundle {
+    pub cert_pem: String,
+    pub key_pem: SecretString,
+}
+
+#[derive(Clone)]
+struct SecretSpec {
     path: String,
     field: String,
 }
 
 /// Strictly HashiCorp Vault KV v2 client.
-/// Never reads upstream API keys from environment variables or plaintext files.
+/// Never reads upstream API keys, egress secrets, or MITM CA keys from env vars or plaintext files.
 pub struct VaultClient {
     cfg: VaultConfig,
     http: reqwest::Client,
-    specs: HashMap<String, UpstreamSecretSpec>,
+    specs: HashMap<String, SecretSpec>,
+    egress_ca_spec: Option<(String, String, String)>,
     session: Mutex<Option<VaultSession>>,
     cache: RwLock<HashMap<String, CachedSecret>>,
     metrics: Option<Arc<RouterMetrics>>,
@@ -75,6 +83,7 @@ impl VaultClient {
     pub fn new(
         cfg: VaultConfig,
         upstreams: &HashMap<String, UpstreamConfig>,
+        egress: Option<&EgressConfig>,
         metrics: Option<Arc<RouterMetrics>>,
     ) -> Result<Arc<Self>> {
         let mut builder = reqwest::Client::builder()
@@ -93,12 +102,12 @@ impl VaultClient {
             .build()
             .context("failed to build HTTP client for Vault")?;
 
-        let specs = upstreams
+        let mut specs: HashMap<String, SecretSpec> = upstreams
             .iter()
             .map(|(name, u)| {
                 (
                     name.clone(),
-                    UpstreamSecretSpec {
+                    SecretSpec {
                         path: u.vault_secret_path.trim_start_matches('/').to_string(),
                         field: u.vault_secret_field.clone(),
                     },
@@ -106,13 +115,57 @@ impl VaultClient {
             })
             .collect();
 
+        let mut egress_ca_spec = None;
+        if let Some(ecfg) = egress.filter(|e| e.enabled) {
+            if let Some(ca_path) = &ecfg.vault_ca_path {
+                egress_ca_spec = Some((
+                    ca_path.trim_start_matches('/').to_string(),
+                    ecfg.vault_ca_cert_field.clone(),
+                    ecfg.vault_ca_key_field.clone(),
+                ));
+            }
+            for (rule_name, hcfg) in &ecfg.hosts {
+                for inj in &hcfg.inject {
+                    let key_id = egress_secret_key_id(rule_name, &inj.handle);
+                    specs.insert(
+                        key_id,
+                        SecretSpec {
+                            path: inj.vault_secret_path.trim_start_matches('/').to_string(),
+                            field: inj.vault_secret_field.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
         Ok(Arc::new(Self {
             cfg,
             http,
             specs,
+            egress_ca_spec,
             session: Mutex::new(None),
             cache: RwLock::new(HashMap::new()),
             metrics,
+        }))
+    }
+
+    /// Loads the egress MITM CA cert & private key exclusively from HashiCorp Vault KV v2.
+    pub async fn fetch_egress_ca(&self) -> Result<Option<EgressCaBundle>> {
+        let Some((path, cert_field, key_field)) = &self.egress_ca_spec else {
+            return Ok(None);
+        };
+        let cert_secret = self
+            .fetch_kv_v2(path, cert_field)
+            .await
+            .with_context(|| format!("failed to load egress CA cert from Vault path '{}'", path))?;
+        let key_secret = self
+            .fetch_kv_v2(path, key_field)
+            .await
+            .with_context(|| format!("failed to load egress CA key from Vault path '{}'", path))?;
+        info!(path = %path, "loaded egress MITM CA cert and private key from HashiCorp Vault");
+        Ok(Some(EgressCaBundle {
+            cert_pem: cert_secret.expose_secret().to_string(),
+            key_pem: key_secret,
         }))
     }
 
@@ -221,7 +274,17 @@ impl VaultClient {
         }
     }
 
-    /// Forces immediate refresh of all upstream keys from Vault (invoked on SIGHUP).
+    /// Returns an egress secret handle's real value from Vault cache (strictly scoped to `rule_name`).
+    pub async fn get_egress_secret(
+        &self,
+        rule_name: &str,
+        handle: &str,
+    ) -> Result<SecretString, VaultError> {
+        let key_id = egress_secret_key_id(rule_name, handle);
+        self.get_upstream_key(&key_id).await
+    }
+
+    /// Forces immediate refresh of all upstream and egress keys from Vault (invoked on SIGHUP).
     pub async fn force_refresh_all(&self) -> Result<()> {
         for (name, spec) in &self.specs {
             let secret = self.fetch_kv_v2(&spec.path, &spec.field).await?;
@@ -401,4 +464,8 @@ fn read_restricted_secret_file(path: &Path) -> Result<SecretString> {
         return Err(anyhow!("Vault auth file {} is empty", path.display()));
     }
     Ok(SecretString::from(trimmed.to_string()))
+}
+
+pub fn egress_secret_key_id(rule_name: &str, handle: &str) -> String {
+    format!("egress:{}:{}", rule_name, handle)
 }

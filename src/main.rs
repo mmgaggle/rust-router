@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use rust_router::cli::{Cli, Commands, TokenAction};
 use rust_router::config::Config;
+use rust_router::egress::{serve_egress, EgressRuntime};
 use rust_router::metrics::{serve_metrics, RouterMetrics};
 use rust_router::proxy::{build_router, AppState};
 use rust_router::store::{format_timestamp_us, parse_duration_secs, CreateTokenParams, Store};
@@ -28,11 +29,27 @@ async fn main() -> Result<()> {
             let vault = VaultClient::new(
                 config.vault.clone(),
                 &config.upstreams,
+                config.egress.as_ref(),
                 Some(metrics.clone()),
             )?;
             let trace_salt = vault.startup_verify().await?;
             let store = Store::open(&config.storage.sqlite_path).await?;
             let trace_writer = TraceWriter::open(config.storage.trace_dir.clone())?;
+
+            let egress_runtime = if let Some(ecfg) = config.egress.as_ref().filter(|e| e.enabled) {
+                Some(
+                    EgressRuntime::new(
+                        ecfg.clone(),
+                        config.storage.trace_dir.clone(),
+                        vault.clone(),
+                        store.clone(),
+                        metrics.clone(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
 
             let state = AppState::new(
                 config.clone(),
@@ -44,22 +61,28 @@ async fn main() -> Result<()> {
             )?;
             let router = build_router(state.clone());
 
-            // SIGHUP reloads TLS certificates and refreshes Vault upstream keys without downtime.
+            // SIGHUP reloads TLS certificates, refreshes Vault secrets, and reloads the egress MITM CA.
             #[cfg(unix)]
             {
                 let resolver = cert_resolver.clone();
                 let vault_reload = vault.clone();
+                let egress_reload = egress_runtime.clone();
                 tokio::spawn(async move {
                     if let Ok(mut sighup) =
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     {
                         while sighup.recv().await.is_some() {
-                            info!("SIGHUP received: reloading TLS cert and Vault secrets");
+                            info!("SIGHUP received: reloading TLS cert, Vault secrets, and egress CA");
                             if let Err(err) = resolver.reload() {
                                 error!(error = %err, "TLS cert reload failed");
                             }
                             if let Err(err) = vault_reload.force_refresh_all().await {
                                 error!(error = %err, "Vault key refresh failed");
+                            }
+                            if let Some(egr) = &egress_reload {
+                                if let Err(err) = egr.reload_ca().await {
+                                    error!(error = %err, "Egress MITM CA reload failed");
+                                }
                             }
                         }
                     }
@@ -88,18 +111,40 @@ async fn main() -> Result<()> {
                 None
             };
 
+            let egress_task = if let Some(egr_rt) = egress_runtime.clone() {
+                let egress_listener = TcpListener::bind(egr_rt.cfg.listen_addr).await?;
+                let mut shutdown_rx_egress = shutdown_rx_tls.clone();
+                Some(tokio::spawn(async move {
+                    if let Err(err) = serve_egress(egress_listener, egr_rt, async move {
+                        let _ = shutdown_rx_egress.changed().await;
+                    })
+                    .await
+                    {
+                        error!(error = %err, "Egress proxy server exited with error");
+                    }
+                }))
+            } else {
+                None
+            };
+
             let listener = TcpListener::bind(config.server.listen_addr).await?;
             serve_tls(listener, tls_config, router, async move {
                 let _ = shutdown_rx_tls.changed().await;
             })
             .await?;
 
+            if let Some(handle) = egress_task {
+                let _ = handle.await;
+            }
             if let Some(handle) = metrics_task {
                 let _ = handle.await;
             }
 
-            info!("draining in-flight KV trace writes...");
+            info!("draining in-flight KV trace and egress audit writes...");
             state.drain_traces().await;
+            if let Some(egr) = &egress_runtime {
+                egr.drain_audits().await;
+            }
             info!("rust-router stopped cleanly");
         }
 

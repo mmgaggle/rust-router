@@ -107,3 +107,35 @@ sum by (agent_id) (rate(rust_router_tokens_total{kind=~"input_uncached|cache_rea
   export OPENAI_BASE_URL="https://llm.broker.internal:8443/openai/v1"
   export OPENAI_API_KEY="rr_..."
   ```
+
+## Egress Intercepting Proxy (`gh`, `git`, `tracker.ceph.io`)
+
+When `[egress]` is enabled (port `3128`), agents run arbitrary CLIs with opaque handles instead of real tokens—Vault injects the real credentials strictly on matching hosts/paths and scrubs any accidental leaks from upstream responses:
+
+1. Store your Agent-VLAN MITM CA and CLI credentials in HashiCorp Vault:
+   ```bash
+   vault kv put secret/rust-router/egress-ca cert_pem=@egress-ca.crt key_pem=@egress-ca.key
+   vault kv put secret/rust-router/egress/github token="github_pat_..."
+   vault kv put secret/rust-router/egress/ceph-tracker api_key="..."
+   ```
+2. Issue an agent token scoped to LLM + egress rules:
+   ```bash
+   rust-router token --config /etc/rust-router/config.toml create \
+     --agent claude-host-01 \
+     --upstreams anthropic,egress:github_api,egress:github_git,egress:github_objects,egress:github_raw,egress:ceph_tracker \
+     --daily-usd 25.0 --ttl 7d
+   ```
+3. On the agent host (with `egress-ca.crt` installed in the OS/runtime CA bundle):
+   ```bash
+   export HTTPS_PROXY="http://agent:rr_...@llm.broker.internal:3128"
+   export GH_TOKEN="vh_github"
+   export REDMINE_API_KEY="vh_redmine"
+
+   # Use HTTPS remotes for git + dummy handle via credential helper (zero real secrets on disk):
+   git config --global credential.helper '!f() { echo username=x-access-token; echo password=vh_github; }; f'
+
+   # Now run CLIs normally:
+   gh pr list -R mmgaggle/rust-router
+   git clone https://github.com/ceph/ceph.git
+   curl -H "X-Redmine-API-Key: $REDMINE_API_KEY" https://tracker.ceph.io/issues/72098.json
+   ```

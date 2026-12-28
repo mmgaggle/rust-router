@@ -8,6 +8,7 @@ description = "Cache-preserving native pass-through LLM proxy with Vault-only se
 anyhow = "1"
 arc-swap = "1"
 axum = { version = "0.7", features = ["http2"] }
+base64 = "0.22"
 blake3 = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -21,6 +22,8 @@ hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 prometheus-client = "0.23"
 rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs", "x509-parser"] }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json", "gzip", "deflate"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-pemfile = "2"
@@ -40,5 +43,4 @@ url = "2"
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
-rcgen = "0.13"
 tempfile = "3"

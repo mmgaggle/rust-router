@@ -89,6 +89,40 @@ pub struct UpstreamOnlyLabels {
     pub upstream: String,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressRequestLabels {
+    pub agent_id: String,
+    pub host: String,
+    pub mode: String,
+    pub method: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressDeniedLabels {
+    pub host: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressInjectLabels {
+    pub agent_id: String,
+    pub host: String,
+    pub handle: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressBytesLabels {
+    pub agent_id: String,
+    pub host: String,
+    pub direction: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct HostOnlyLabels {
+    pub host: String,
+}
+
 pub struct RouterMetrics {
     registry: Registry,
     pub requests_total: Family<RequestLabels, Counter>,
@@ -104,6 +138,11 @@ pub struct RouterMetrics {
     pub tpot_seconds: Family<LatencyLabels, Histogram>,
     pub vault_refresh_total: Family<VaultRefreshLabels, Counter>,
     pub trace_incomplete_total: Family<UpstreamOnlyLabels, Counter>,
+    pub egress_requests_total: Family<EgressRequestLabels, Counter>,
+    pub egress_denied_total: Family<EgressDeniedLabels, Counter>,
+    pub egress_secret_injections_total: Family<EgressInjectLabels, Counter>,
+    pub egress_secrets_scrubbed_total: Family<HostOnlyLabels, Counter>,
+    pub egress_bytes_total: Family<EgressBytesLabels, Counter>,
 }
 
 /// RAII guard that increments `in_flight_requests` on creation and decrements it on drop
@@ -225,6 +264,41 @@ impl RouterMetrics {
             trace_incomplete_total.clone(),
         );
 
+        let egress_requests_total = Family::<EgressRequestLabels, Counter>::default();
+        registry.register(
+            "egress_requests",
+            "Completed egress proxy requests/tunnels by agent, host, mode, method, and status",
+            egress_requests_total.clone(),
+        );
+
+        let egress_denied_total = Family::<EgressDeniedLabels, Counter>::default();
+        registry.register(
+            "egress_denied",
+            "Egress requests denied by host allowlist, port, auth, or path/method policy",
+            egress_denied_total.clone(),
+        );
+
+        let egress_secret_injections_total = Family::<EgressInjectLabels, Counter>::default();
+        registry.register(
+            "egress_secret_injections",
+            "Host-bound Vault secret handle substitutions performed on egress requests",
+            egress_secret_injections_total.clone(),
+        );
+
+        let egress_secrets_scrubbed_total = Family::<HostOnlyLabels, Counter>::default();
+        registry.register(
+            "egress_secrets_scrubbed",
+            "Occurrences of real Vault secrets redacted from upstream egress responses",
+            egress_secrets_scrubbed_total.clone(),
+        );
+
+        let egress_bytes_total = Family::<EgressBytesLabels, Counter>::default();
+        registry.register(
+            "egress_bytes",
+            "Total egress proxy payload bytes transferred (tx/rx)",
+            egress_bytes_total.clone(),
+        );
+
         Arc::new(Self {
             registry,
             requests_total,
@@ -240,6 +314,11 @@ impl RouterMetrics {
             tpot_seconds,
             vault_refresh_total,
             trace_incomplete_total,
+            egress_requests_total,
+            egress_denied_total,
+            egress_secret_injections_total,
+            egress_secrets_scrubbed_total,
+            egress_bytes_total,
         })
     }
 

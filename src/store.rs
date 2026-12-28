@@ -394,6 +394,55 @@ impl Store {
         })
     }
 
+    /// Authenticates a disposable token for the egress proxy (verifying not revoked, not expired,
+    /// and allowed for `"egress"`, `"egress:<rule_name>"`, or `"*"`).
+    pub async fn authenticate_egress(
+        &self,
+        raw_token: &str,
+        rule_name: &str,
+    ) -> Result<String, AuthError> {
+        let token_hash = hash_token(raw_token);
+        let row = sqlx::query(
+            r#"
+            SELECT agent_id, allowed_upstreams, expires_at_us, revoked_at_us
+            FROM tokens
+            WHERE token_hash = ?
+            "#,
+        )
+        .bind(&token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthError::Internal(e.to_string()))?;
+
+        let row = row.ok_or(AuthError::InvalidToken)?;
+
+        let revoked_at: Option<i64> = row.get("revoked_at_us");
+        if revoked_at.is_some() {
+            return Err(AuthError::Revoked);
+        }
+
+        let now_us = Utc::now().timestamp_micros();
+        let expires_at: Option<i64> = row.get("expires_at_us");
+        if let Some(exp) = expires_at {
+            if now_us >= exp {
+                return Err(AuthError::Expired);
+            }
+        }
+
+        let allowed_str: String = row.get("allowed_upstreams");
+        let allowed: Vec<String> = serde_json::from_str(&allowed_str)
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        let specific = format!("egress:{}", rule_name);
+        if !allowed
+            .iter()
+            .any(|u| u == "*" || u == "egress" || u == &specific)
+        {
+            return Err(AuthError::UpstreamNotAllowed(specific));
+        }
+
+        Ok(row.get("agent_id"))
+    }
+
     pub async fn record_usage(&self, u: &UsageInsert) -> Result<()> {
         sqlx::query(
             r#"

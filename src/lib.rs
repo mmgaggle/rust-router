@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod egress;
 pub mod fingerprint;
 pub mod metrics;
 pub mod proxy;
